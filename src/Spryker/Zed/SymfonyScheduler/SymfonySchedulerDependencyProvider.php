@@ -43,6 +43,8 @@ class SymfonySchedulerDependencyProvider extends AbstractBundleDependencyProvide
     }
 
     /**
+     * @api
+     *
      * @return array<\Spryker\Shared\SymfonySchedulerExtension\Dependency\Plugin\SchedulerHandlerProviderPluginInterface>
      */
     protected function getSchedulerHandlerProviderPlugins(): array
