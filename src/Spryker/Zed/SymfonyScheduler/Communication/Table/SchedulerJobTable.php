@@ -141,12 +141,13 @@ class SchedulerJobTable extends AbstractTable
             static::COL_STARTED_AT,
             static::COL_FINISHED_AT,
         ]);
-        $config->setSearchable([
-            static::COL_NAME,
-            static::COL_COMMAND,
-            static::COL_STATUS,
+        $config->setSearchableColumns([
+            static::COL_NAME => static::COL_NAME,
+            static::COL_COMMAND => static::COL_COMMAND,
+            static::COL_STATUS => static::COL_STATUS,
         ]);
         $config->setPaging(false);
+        $config->setServerSide(false);
 
         $this->setTableIdentifier(static::TABLE_IDENTIFIER);
 

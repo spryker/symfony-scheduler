@@ -8,7 +8,7 @@
         "php": ">=8.3",
         "psr/cache": "^3.0.0",
         "spryker/container": "^1.0.0",
-        "spryker/gui": "^5.8.0",
+        "spryker/gui": "^5.16.2",
         "spryker/kernel": "^3.30.0",
         "spryker/lock": "^1.1.0",
         "spryker/log": "^3.20.0",
