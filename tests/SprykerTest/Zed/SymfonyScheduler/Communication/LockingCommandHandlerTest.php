@@ -7,16 +7,20 @@
 
 namespace SprykerTest\Zed\SymfonyScheduler\Communication;
 
+use ArrayObject;
 use Codeception\Test\Unit;
 use PHPUnit\Framework\MockObject\MockObject;
+use Psr\Log\LoggerInterface;
 use RuntimeException;
 use Spryker\Client\Lock\LockClientInterface;
+use Spryker\Client\SymfonyScheduler\Lock\AcquiredLockRegistryInterface;
 use Spryker\Client\SymfonyScheduler\Message\ScheduledCommandMessage;
 use Spryker\Client\SymfonyScheduler\MessageHandler\CommandHandler;
 use Spryker\Client\SymfonyScheduler\MessageHandler\LockingCommandHandler;
 use Spryker\Client\SymfonyScheduler\Reader\CronJobConfigReaderInterface;
 use Spryker\Client\SymfonyScheduler\Reader\JobStateReaderInterface;
 use Spryker\Client\SymfonyScheduler\SymfonySchedulerConfig;
+use Spryker\Shared\Log\Config\LoggerConfigInterface;
 use Symfony\Component\Lock\Exception\LockAcquiringException;
 use Symfony\Component\Lock\Exception\LockReleasingException;
 use Symfony\Component\Lock\LockInterface;
@@ -61,6 +65,20 @@ class LockingCommandHandlerTest extends Unit
         $this->assertNull($result);
     }
 
+    public function testKeepsTheExecutionLockRegisteredOnlyWhileTheCommandRunsEvenWhenTheCommandThrows(): void
+    {
+        // Arrange
+        $calls = new ArrayObject();
+        $lockMock = $this->createLockMock(true);
+        $lockingCommandHandler = $this->createCallRecordingLockingCommandHandler($lockMock, $calls);
+
+        // Act
+        $lockingCommandHandler($this->createScheduledCommandMessage());
+
+        // Assert
+        $this->assertSame([['register', $lockMock], ['command', null], ['unregister', $lockMock]], $calls->getArrayCopy());
+    }
+
     public function testSkipsTheCommandWhenAnotherWorkerHoldsTheLock(): void
     {
         // Arrange
@@ -95,6 +113,7 @@ class LockingCommandHandlerTest extends Unit
             $this->createJobStateReaderMock(true),
             $this->createCronJobConfigReaderMock(false),
             new SymfonySchedulerConfig(),
+            $this->createMock(AcquiredLockRegistryInterface::class),
         );
 
         // Act
@@ -124,6 +143,17 @@ class LockingCommandHandlerTest extends Unit
 
         // Assert
         $this->assertNull($result);
+    }
+
+    public function testLogsAWarningWhenTheLockStoreIsUnreachable(): void
+    {
+        // Arrange
+        $loggerMock = $this->createMock(LoggerInterface::class);
+        $loggerMock->expects($this->once())->method('warning');
+        $lockingCommandHandler = $this->createLockingCommandHandlerWithUnreachableLockStore($loggerMock);
+
+        // Act
+        $lockingCommandHandler($this->createScheduledCommandMessage());
     }
 
     /**
@@ -202,6 +232,7 @@ class LockingCommandHandlerTest extends Unit
             $this->createJobStateReaderMock(false),
             $this->createCronJobConfigReaderMock(true),
             new SymfonySchedulerConfig(),
+            $this->createMock(AcquiredLockRegistryInterface::class),
         );
 
         // Act
@@ -223,6 +254,7 @@ class LockingCommandHandlerTest extends Unit
             $this->createJobStateReaderMock(true),
             $this->createCronJobConfigReaderMock(true),
             new SymfonySchedulerConfig(),
+            $this->createMock(AcquiredLockRegistryInterface::class),
         );
 
         // Act
@@ -230,6 +262,62 @@ class LockingCommandHandlerTest extends Unit
 
         // Assert
         $this->assertNull($result);
+    }
+
+    /**
+     * @param \ArrayObject<int, array{0: string, 1: \Symfony\Component\Lock\LockInterface|null}> $calls
+     */
+    protected function createCallRecordingLockingCommandHandler(LockInterface $lock, ArrayObject $calls): LockingCommandHandler
+    {
+        $acquiredLockRegistryMock = $this->createMock(AcquiredLockRegistryInterface::class);
+        $acquiredLockRegistryMock->method('register')->willReturnCallback(fn (LockInterface $registeredLock) => $calls->append(['register', $registeredLock]));
+        $acquiredLockRegistryMock->method('unregister')->willReturnCallback(fn (LockInterface $unregisteredLock) => $calls->append(['unregister', $unregisteredLock]));
+
+        $commandHandlerMock = $this->createMock(CommandHandler::class);
+        $commandHandlerMock->method('__invoke')->willReturnCallback(function () use ($calls): void {
+            $calls->append(['command', null]);
+
+            throw new RuntimeException('process exploded');
+        });
+
+        $lockClientMock = $this->createMock(LockClientInterface::class);
+        $lockClientMock->method('createLock')->willReturn($lock);
+
+        return new LockingCommandHandler(
+            $commandHandlerMock,
+            $lockClientMock,
+            $this->createJobStateReaderMock(false),
+            $this->createCronJobConfigReaderMock(false),
+            new SymfonySchedulerConfig(),
+            $acquiredLockRegistryMock,
+        );
+    }
+
+    protected function createLockingCommandHandlerWithUnreachableLockStore(LoggerInterface $logger): LockingCommandHandler
+    {
+        $lockMock = $this->createMock(LockInterface::class);
+        $lockMock->method('acquire')->willThrowException(new LockAcquiringException('redis is down'));
+        $lockClientMock = $this->createMock(LockClientInterface::class);
+        $lockClientMock->method('createLock')->willReturn($lockMock);
+
+        $lockingCommandHandler = new class (
+            $this->createMock(CommandHandler::class),
+            $lockClientMock,
+            $this->createJobStateReaderMock(false),
+            $this->createCronJobConfigReaderMock(false),
+            new SymfonySchedulerConfig(),
+            $this->createMock(AcquiredLockRegistryInterface::class),
+        ) extends LockingCommandHandler {
+            public LoggerInterface $logger;
+
+            protected function getLogger(?LoggerConfigInterface $loggerConfig = null): LoggerInterface
+            {
+                return $this->logger;
+            }
+        };
+        $lockingCommandHandler->logger = $logger;
+
+        return $lockingCommandHandler;
     }
 
     protected function createCronJobConfigReaderMock(bool $isLockDisabled): CronJobConfigReaderInterface|MockObject
@@ -280,6 +368,7 @@ class LockingCommandHandlerTest extends Unit
             $this->createJobStateReaderMock($isDisabled),
             $this->createCronJobConfigReaderMock(false),
             new SymfonySchedulerConfig(),
+            $this->createMock(AcquiredLockRegistryInterface::class),
         );
     }
 }

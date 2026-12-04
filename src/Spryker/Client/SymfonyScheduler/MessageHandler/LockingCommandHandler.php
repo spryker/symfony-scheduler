@@ -8,6 +8,7 @@
 namespace Spryker\Client\SymfonyScheduler\MessageHandler;
 
 use Spryker\Client\Lock\LockClientInterface;
+use Spryker\Client\SymfonyScheduler\Lock\AcquiredLockRegistryInterface;
 use Spryker\Client\SymfonyScheduler\Message\CommandMessage;
 use Spryker\Client\SymfonyScheduler\Message\CommandMessageInterface;
 use Spryker\Client\SymfonyScheduler\Message\ScheduledCommandMessage;
@@ -27,6 +28,8 @@ class LockingCommandHandler
 
     protected const string LOG_MESSAGE_EXECUTION_FAILED = 'Scheduler job threw while executing; the message is acknowledged so the queue keeps draining.';
 
+    protected const string LOG_MESSAGE_LOCK_ACQUIRE_FAILED = 'Scheduler job execution lock could not be acquired because the lock store failed; the run is skipped.';
+
     protected const string LOG_MESSAGE_LOCK_RELEASE_FAILED = 'Scheduler job execution lock could not be released; it will expire on its own.';
 
     protected const string LOG_KEY_EXCEPTION = 'exception';
@@ -42,7 +45,8 @@ class LockingCommandHandler
         protected LockClientInterface $lockClient,
         protected JobStateReaderInterface $jobStateReader,
         protected CronJobConfigReaderInterface $cronJobConfigReader,
-        protected SymfonySchedulerConfig $symfonySchedulerConfig
+        protected SymfonySchedulerConfig $symfonySchedulerConfig,
+        protected AcquiredLockRegistryInterface $acquiredLockRegistry
     ) {
     }
 
@@ -66,6 +70,11 @@ class LockingCommandHandler
         try {
             $isLockAcquired = $lock->acquire();
         } catch (LockExceptionInterface $lockException) {
+            $this->getLogger()->warning(
+                static::LOG_MESSAGE_LOCK_ACQUIRE_FAILED,
+                $this->buildLogContext($scheduledCommandMessage) + [static::LOG_KEY_EXCEPTION => $lockException],
+            );
+
             return null;
         }
 
@@ -73,9 +82,12 @@ class LockingCommandHandler
             return null;
         }
 
+        $this->acquiredLockRegistry->register($lock);
+
         try {
             return $this->runCommand($scheduledCommandMessage);
         } finally {
+            $this->acquiredLockRegistry->unregister($lock);
             $this->releaseQuietly($lock, $scheduledCommandMessage);
         }
     }

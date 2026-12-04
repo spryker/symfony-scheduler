@@ -55,10 +55,16 @@ class ConfigBasedCronJobsBuilder implements CronJobsBuilderInterface
             $message->setName($key);
 
             $cronTrigger = RecurringMessage::cron($cronJob['schedule'], $message)->getTrigger();
-            $trigger = new RunRequestAwareCronTrigger($cronTrigger, $this->jobRunRequestReader, $key);
+            $trigger = new RunRequestAwareCronTrigger(
+                $cronTrigger,
+                $this->jobRunRequestReader,
+                $key,
+                $this->cronJobConfigReader->isRunOnStartEnabled($key),
+            );
 
             $schedule = new Schedule();
             $schedule->add(RecurringMessage::trigger($trigger, $message));
+            $this->enableProcessOnlyLastMissedRun($schedule);
 
             $scheduleStateCache = $this->scheduleStateCacheProvider->findCache();
             if ($scheduleStateCache !== null) {
@@ -109,5 +115,16 @@ class ConfigBasedCronJobsBuilder implements CronJobsBuilderInterface
         $store = isset($cronJob['store']) ? ' export APPLICATION_STORE=' . $cronJob['store'] : '';
 
         return sprintf('%s%s %s', $store, $region, $cronJob['command']);
+    }
+
+    protected function enableProcessOnlyLastMissedRun(Schedule $schedule): void
+    {
+        // symfony/scheduler 6.4 has no processOnlyLastMissedRun().
+        // @phpstan-ignore function.alreadyNarrowedType
+        if (!method_exists($schedule, 'processOnlyLastMissedRun')) {
+            return;
+        }
+
+        $schedule->processOnlyLastMissedRun(true);
     }
 }

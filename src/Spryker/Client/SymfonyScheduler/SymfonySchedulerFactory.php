@@ -22,6 +22,8 @@ use Spryker\Client\SymfonyScheduler\Cache\ScheduleStateCacheProvider;
 use Spryker\Client\SymfonyScheduler\Cache\ScheduleStateCacheProviderInterface;
 use Spryker\Client\SymfonyScheduler\Guard\SchedulerTransportConsumeGuard;
 use Spryker\Client\SymfonyScheduler\Guard\SchedulerTransportConsumeGuardInterface;
+use Spryker\Client\SymfonyScheduler\Lock\AcquiredLockRegistry;
+use Spryker\Client\SymfonyScheduler\Lock\AcquiredLockRegistryInterface;
 use Spryker\Client\SymfonyScheduler\Lock\ScheduleLockProvider;
 use Spryker\Client\SymfonyScheduler\Lock\ScheduleLockProviderInterface;
 use Spryker\Client\SymfonyScheduler\Mapper\JobStatusMapper;
@@ -63,6 +65,8 @@ use Symfony\Component\Scheduler\Messenger\SchedulerTransportFactory;
  */
 class SymfonySchedulerFactory extends AbstractFactory
 {
+    protected static ?AcquiredLockRegistryInterface $acquiredLockRegistry = null;
+
     public function createSymfonySchedulerRedisWrapper(): SymfonySchedulerRedisWrapperInterface
     {
         return new SymfonySchedulerRedisWrapper(
@@ -144,6 +148,9 @@ class SymfonySchedulerFactory extends AbstractFactory
         return new CommandHandler(
             $this->createJobStatusWriter(),
             $this->createJobStateReader(),
+            $this->createCronJobConfigReader(),
+            $this->getAcquiredLockRegistry(),
+            $this->getConfig(),
         );
     }
 
@@ -187,12 +194,18 @@ class SymfonySchedulerFactory extends AbstractFactory
             $this->createJobStateReader(),
             $this->createCronJobConfigReader(),
             $this->getConfig(),
+            $this->getAcquiredLockRegistry(),
         );
     }
 
     public function createScheduleLockProvider(): ScheduleLockProviderInterface
     {
-        return new ScheduleLockProvider($this->getLockClient(), $this->getConfig());
+        return new ScheduleLockProvider($this->getLockClient(), $this->getConfig(), $this->getAcquiredLockRegistry());
+    }
+
+    public function getAcquiredLockRegistry(): AcquiredLockRegistryInterface
+    {
+        return static::$acquiredLockRegistry ??= new AcquiredLockRegistry();
     }
 
     public function createCronJobConfigReader(): CronJobConfigReaderInterface

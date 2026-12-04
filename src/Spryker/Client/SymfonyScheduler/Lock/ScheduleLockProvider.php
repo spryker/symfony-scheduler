@@ -21,16 +21,21 @@ class ScheduleLockProvider implements ScheduleLockProviderInterface
 
     public function __construct(
         protected LockClientInterface $lockClient,
-        protected SymfonySchedulerConfig $symfonySchedulerConfig
+        protected SymfonySchedulerConfig $symfonySchedulerConfig,
+        protected AcquiredLockRegistryInterface $acquiredLockRegistry
     ) {
     }
 
     public function createScheduleLock(string $cronJobKey): LockInterface
     {
-        return new TtlCappedLock(
+        $lock = new TtlCappedLock(
             $this->lockClient,
             $this->symfonySchedulerConfig,
             sprintf(static::LOCK_RESOURCE_PATTERN, $cronJobKey),
         );
+
+        $this->acquiredLockRegistry->register($lock);
+
+        return $lock;
     }
 }

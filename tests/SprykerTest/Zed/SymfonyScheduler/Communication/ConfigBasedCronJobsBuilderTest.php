@@ -21,6 +21,7 @@ use Spryker\Client\SymfonyScheduler\SymfonySchedulerConfig;
 use Symfony\Component\Scheduler\Generator\MessageContext;
 use Symfony\Component\Scheduler\RecurringMessage;
 use Symfony\Component\Scheduler\Schedule;
+use Symfony\Component\Scheduler\Trigger\TriggerInterface;
 
 /**
  * Auto-generated group annotations
@@ -85,6 +86,39 @@ class ConfigBasedCronJobsBuilderTest extends Unit
         $this->assertStringContainsString('queue:worker:start', $message->getCommand());
     }
 
+    public function testBuildScheduleFiresOnStartOnlyForJobsFlaggedRunOnStart(): void
+    {
+        // Arrange
+        $schedules = $this->createCronJobsBuilder()->buildSchedule();
+        $run = new DateTimeImmutable('2026-07-21 10:00:30');
+
+        // Act
+        $syncJobNextRunDate = $this->extractTrigger($schedules[static::SYNC_JOB_NAME])->getNextRunDate($run);
+        $asyncJobNextRunDate = $this->extractTrigger($schedules[static::ASYNC_JOB_NAME])->getNextRunDate($run);
+
+        // Assert
+        $this->assertGreaterThan($run, $syncJobNextRunDate);
+        $this->assertLessThanOrEqual($run->modify('+1 second'), $syncJobNextRunDate);
+        $this->assertEquals(new DateTimeImmutable('2026-07-21 10:01:00'), $asyncJobNextRunDate);
+    }
+
+    /**
+     * A sync job that runs as long as its cron interval never catches up with a replay of every missed run,
+     * so the consumer would never reach its time limit.
+     */
+    public function testBuildScheduleReplaysOnlyTheLastMissedRun(): void
+    {
+        // Arrange
+        $cronJobsBuilder = $this->createCronJobsBuilder();
+
+        // Act
+        $schedules = $cronJobsBuilder->buildSchedule();
+
+        // Assert
+        $this->assertTrue($schedules[static::SYNC_JOB_NAME]->shouldProcessOnlyLastMissedRun());
+        $this->assertTrue($schedules[static::ASYNC_JOB_NAME]->shouldProcessOnlyLastMissedRun());
+    }
+
     protected function createCronJobsBuilder(): ConfigBasedCronJobsBuilder
     {
         $symfonySchedulerConfigMock = $this->createMock(SymfonySchedulerConfig::class);
@@ -105,6 +139,9 @@ class ConfigBasedCronJobsBuilderTest extends Unit
         $cronJobConfigReaderMock = $this->createMock(CronJobConfigReaderInterface::class);
         $cronJobConfigReaderMock
             ->method('isSyncExecutionEnabled')
+            ->willReturnCallback(fn (string $name): bool => $name === static::SYNC_JOB_NAME);
+        $cronJobConfigReaderMock
+            ->method('isRunOnStartEnabled')
             ->willReturnCallback(fn (string $name): bool => $name === static::SYNC_JOB_NAME);
         // Keeps the schedule free of a lock, which this test does not exercise.
         $cronJobConfigReaderMock
@@ -127,6 +164,13 @@ class ConfigBasedCronJobsBuilderTest extends Unit
         );
     }
 
+    protected function extractTrigger(Schedule $schedule): TriggerInterface
+    {
+        $recurringMessages = $schedule->getRecurringMessages();
+
+        return reset($recurringMessages)->getTrigger();
+    }
+
     /**
      * @param \Symfony\Component\Scheduler\Schedule $schedule
      * @param string $scheduleName
@@ -135,9 +179,7 @@ class ConfigBasedCronJobsBuilderTest extends Unit
      */
     protected function extractMessage(Schedule $schedule, string $scheduleName)
     {
-        $reflectionProperty = (new ReflectionClass($schedule))->getProperty('messages');
-        /** @var array<\Symfony\Component\Scheduler\RecurringMessage> $recurringMessages */
-        $recurringMessages = $reflectionProperty->getValue($schedule);
+        $recurringMessages = $schedule->getRecurringMessages();
 
         /** @var \Symfony\Component\Scheduler\RecurringMessage $recurringMessage */
         $recurringMessage = reset($recurringMessages);

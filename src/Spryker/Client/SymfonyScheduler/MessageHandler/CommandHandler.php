@@ -11,12 +11,16 @@ use DateTimeImmutable;
 use DateTimeInterface;
 use Generated\Shared\Transfer\SchedulerJobStatusTransfer;
 use Monolog\Logger;
+use Spryker\Client\SymfonyScheduler\Lock\AcquiredLockRegistryInterface;
 use Spryker\Client\SymfonyScheduler\Message\CommandMessageInterface;
+use Spryker\Client\SymfonyScheduler\Reader\CronJobConfigReaderInterface;
 use Spryker\Client\SymfonyScheduler\Reader\JobStateReaderInterface;
+use Spryker\Client\SymfonyScheduler\SymfonySchedulerConfig as SymfonySchedulerClientConfig;
 use Spryker\Client\SymfonyScheduler\Writer\JobStatusWriterInterface;
 use Spryker\Shared\Log\LoggerTrait;
 use Spryker\Shared\SymfonyScheduler\SymfonySchedulerConfig;
 use Symfony\Component\Process\Process;
+use Throwable;
 
 class CommandHandler
 {
@@ -27,11 +31,13 @@ class CommandHandler
      */
     protected const array HANDLED_SIGNALS = [SIGTERM, SIGINT];
 
-    protected const int PROCESS_TIMEOUT_SECONDS = 300;
-
     protected const int STOP_TIMEOUT_SECONDS = 10;
 
     protected const int POLL_INTERVAL_MICROSECONDS = 100000;
+
+    protected const int LOCK_REFRESHES_PER_TTL = 3;
+
+    protected const int MAX_OUTPUT_BYTES = 65536;
 
     protected const string LOG_MESSAGE = 'Scheduler job executed.';
 
@@ -59,14 +65,21 @@ class CommandHandler
 
     protected const int BYTES_PER_KILOBYTE = 1024;
 
+    protected const string TIMEOUT_MESSAGE_TEMPLATE = 'Scheduler job stopped after its timeout of %d seconds.';
+
     /**
      * @var array<string>
      */
     protected array $output = [];
 
+    protected int $outputBytes = 0;
+
     public function __construct(
         protected JobStatusWriterInterface $jobStatusWriter,
-        protected JobStateReaderInterface $jobStateReader
+        protected JobStateReaderInterface $jobStateReader,
+        protected CronJobConfigReaderInterface $cronJobConfigReader,
+        protected AcquiredLockRegistryInterface $acquiredLockRegistry,
+        protected SymfonySchedulerClientConfig $symfonySchedulerConfig
     ) {
     }
 
@@ -78,28 +91,38 @@ class CommandHandler
             return null;
         }
 
+        $this->resetOutput();
         $startedAt = new DateTimeImmutable();
         $schedulerJobStatusTransfer = $this->createRunningJobStatusTransfer($commandMessage, $startedAt);
         $this->jobStatusWriter->saveJobStatus($schedulerJobStatusTransfer);
 
         $process = Process::fromShellCommandline($commandMessage->getCommand());
-        $process->setTimeout(static::PROCESS_TIMEOUT_SECONDS);
+        $timeout = $this->cronJobConfigReader->getTimeout((string)$commandMessage->getName());
 
         $previousHandlers = $this->installSignalHandlers($process);
         $peakMemoryBytes = 0;
 
         try {
             $process->start(function ($type, $buffer): void {
-                $this->output[] = $buffer;
+                $this->appendOutput($buffer);
             });
 
             $pid = $process->getPid();
+            $deadline = microtime(true) + $timeout;
+            $lockRefreshInterval = $this->getLockRefreshInterval();
+            $nextLockRefreshAt = microtime(true) + $lockRefreshInterval;
 
-            while ($process->isRunning()) {
-                $process->checkTimeout();
+            while ($process->isRunning() && microtime(true) < $deadline) {
                 $peakMemoryBytes = max($peakMemoryBytes, $this->readProcessMemoryUsage($pid));
+                $nextLockRefreshAt = $this->refreshLocksWhenDue($nextLockRefreshAt, $lockRefreshInterval);
                 usleep(static::POLL_INTERVAL_MICROSECONDS);
             }
+
+            $this->stopTimedOutProcess($process, $timeout);
+        } catch (Throwable $throwable) {
+            $this->failRunningJob($process, $schedulerJobStatusTransfer, $throwable);
+
+            throw $throwable;
         } finally {
             $this->restoreSignalHandlers($previousHandlers);
         }
@@ -113,9 +136,68 @@ class CommandHandler
 
         $this->logExecution($commandMessage, $process, $startedAt, $finishedAt, $peakMemoryBytes);
 
-        $this->output = [];
+        $this->resetOutput();
 
-        return $commandMessage->getCommand() . ' ' . $result;
+        if ($isSuccessful) {
+            return null;
+        }
+
+        return sprintf('%s %s', $commandMessage->getCommand(), $result);
+    }
+
+    protected function getLockRefreshInterval(): float
+    {
+        $lowestLockTtl = min($this->symfonySchedulerConfig->getLockTTL(), $this->symfonySchedulerConfig->getJobExecutionLockTtl());
+
+        return $lowestLockTtl / static::LOCK_REFRESHES_PER_TTL;
+    }
+
+    protected function refreshLocksWhenDue(float $nextLockRefreshAt, float $lockRefreshInterval): float
+    {
+        if (microtime(true) < $nextLockRefreshAt) {
+            return $nextLockRefreshAt;
+        }
+
+        $this->acquiredLockRegistry->refreshAcquiredLocks();
+
+        return microtime(true) + $lockRefreshInterval;
+    }
+
+    protected function failRunningJob(Process $process, SchedulerJobStatusTransfer $schedulerJobStatusTransfer, Throwable $throwable): void
+    {
+        if ($process->isRunning()) {
+            $process->stop(static::STOP_TIMEOUT_SECONDS, SIGTERM);
+        }
+
+        $this->updateFinishedJobStatus($schedulerJobStatusTransfer, false, $throwable->getMessage(), new DateTimeImmutable());
+        $this->jobStatusWriter->saveJobStatus($schedulerJobStatusTransfer);
+        $this->resetOutput();
+    }
+
+    protected function appendOutput(string $buffer): void
+    {
+        $this->output[] = $buffer;
+        $this->outputBytes += strlen($buffer);
+
+        while ($this->outputBytes > static::MAX_OUTPUT_BYTES && isset($this->output[1])) {
+            $this->outputBytes -= strlen((string)array_shift($this->output));
+        }
+    }
+
+    protected function resetOutput(): void
+    {
+        $this->output = [];
+        $this->outputBytes = 0;
+    }
+
+    protected function stopTimedOutProcess(Process $process, int $timeout): void
+    {
+        if (!$process->isRunning()) {
+            return;
+        }
+
+        $process->stop(static::STOP_TIMEOUT_SECONDS, SIGTERM);
+        $this->appendOutput(sprintf(static::TIMEOUT_MESSAGE_TEMPLATE, $timeout));
     }
 
     protected function createRunningJobStatusTransfer(
@@ -220,15 +302,37 @@ class CommandHandler
                     $process->stop(static::STOP_TIMEOUT_SECONDS, SIGTERM);
                 }
 
-                if (is_callable($previousHandler)) {
-                    // A restored signal handler receives the signal number; the pcntl stub types it as a 0-arg callable.
-                    // @phpstan-ignore-next-line
-                    $previousHandler($receivedSignal);
-                }
+                $this->acquiredLockRegistry->releaseAcquiredLocks();
+                $this->forwardSignal($receivedSignal, $previousHandler);
             });
         }
 
         return $previousHandlers;
+    }
+
+    protected function forwardSignal(int $signal, callable|int|string $previousHandler): void
+    {
+        if (is_callable($previousHandler)) {
+            $previousHandler($signal);
+
+            return;
+        }
+
+        if (!is_int($previousHandler)) {
+            return;
+        }
+
+        pcntl_signal($signal, $previousHandler);
+        $this->raiseSignal($signal);
+    }
+
+    protected function raiseSignal(int $signal): void
+    {
+        if (!function_exists('posix_kill') || !function_exists('posix_getpid')) {
+            return;
+        }
+
+        posix_kill(posix_getpid(), $signal);
     }
 
     /**

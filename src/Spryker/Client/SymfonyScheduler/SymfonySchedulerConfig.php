@@ -21,7 +21,7 @@ class SymfonySchedulerConfig extends AbstractBundleConfig
 
     protected const int SCAN_CHUNK_SIZE = 100;
 
-    protected const float DEFAULT_LOCK_TTL_SECONDS = 300.0;
+    protected const float DEFAULT_LOCK_TTL_SECONDS = 60.0;
 
     protected const string DEFAULT_JOB_TRANSPORT_NAME = 'scheduler-jobs';
 
@@ -31,7 +31,9 @@ class SymfonySchedulerConfig extends AbstractBundleConfig
 
     protected const string DEFAULT_AMQP_VIRTUAL_HOST = '/';
 
-    protected const float DEFAULT_JOB_EXECUTION_LOCK_TTL_SECONDS = 360.0;
+    protected const float DEFAULT_JOB_EXECUTION_LOCK_TTL_SECONDS = 60.0;
+
+    protected const int DEFAULT_JOB_TIMEOUT_SECONDS = 300;
 
     protected const string SCHEDULE_STATE_STORAGE_KEY_PREFIX = 'scheduler:state:';
 
@@ -41,6 +43,8 @@ class SymfonySchedulerConfig extends AbstractBundleConfig
      * - Each job is represented as an associative array with keys as an unique job name and values as an array of job configuration options.
      * - Schedule option follows the cron expression format. Or it can be a predefined string like '@daily', '@hourly', etc.
      * - Optional `priority` option defines the consumption order of the job transport. The higher the number, the earlier it is polled by the worker. Defaults to `0` when omitted.
+     * - Optional `timeout` option defines the time in seconds after which the running job is stopped. Defaults to {@link getDefaultJobTimeout()} when omitted.
+     * - Optional `run_on_start` option runs the job once as soon as a consumer starts, and then on its schedule.
      *
      * @api
      *
@@ -63,12 +67,26 @@ class SymfonySchedulerConfig extends AbstractBundleConfig
     /**
      * Specification:
      * - Returns the time in seconds for which the lock will be held when a scheduled job is running.
+     * - A running job refreshes its locks after one third of the lower value of {@link getLockTTL()} and {@link getJobExecutionLockTtl()}.
+     * - A worker that is killed without a release blocks the job for this time.
      *
      * @api
      */
     public function getLockTTL(): float
     {
         return static::DEFAULT_LOCK_TTL_SECONDS;
+    }
+
+    /**
+     * Specification:
+     * - Returns the time in seconds after which a running scheduled job is stopped.
+     * - Applies to every job that does not define its own `timeout` option.
+     *
+     * @api
+     */
+    public function getDefaultJobTimeout(): int
+    {
+        return static::DEFAULT_JOB_TIMEOUT_SECONDS;
     }
 
     /**
@@ -242,6 +260,7 @@ class SymfonySchedulerConfig extends AbstractBundleConfig
     /**
      * Specification:
      * - Returns the time in seconds a per-job execution lock is held while the job runs.
+     * - A running job refreshes its locks after one third of the lower value of {@link getLockTTL()} and {@link getJobExecutionLockTtl()}.
      *
      * @api
      */

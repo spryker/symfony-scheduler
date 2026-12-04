@@ -15,4 +15,8 @@ interface CronJobConfigReaderInterface
      * Tells whether the job runs inside the polling loop instead of being handed to the execution queue.
      */
     public function isSyncExecutionEnabled(string $name): bool;
+
+    public function isRunOnStartEnabled(string $name): bool;
+
+    public function getTimeout(string $name): int;
 }
